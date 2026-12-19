@@ -1,23 +1,38 @@
 package com.example.camviewer
 
 import android.app.Activity
+import android.app.DatePickerDialog
+import android.app.DownloadManager
+import android.app.TimePickerDialog
+import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.TrafficStats
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Process
+import android.provider.MediaStore
 import android.util.Base64
+import android.view.TextureView
+import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -29,13 +44,17 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -43,6 +62,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.rtsp.RtspMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -55,8 +75,13 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URI
+import java.net.URLDecoder
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
 
 // --- МОДЕЛИ ДАННЫХ ---
@@ -64,7 +89,8 @@ import java.util.UUID
 data class CameraItem(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
-    val rtspUrl: String
+    val rtspUrl: String,
+    val subRtspUrl: String = "" // Дополнительный поток (SD) для сетки
 )
 
 data class StreamStats(
@@ -74,15 +100,31 @@ data class StreamStats(
     val videoCodec: String = "Определяется..."
 )
 
+data class ArchiveSettings(
+    val ip: String = "192.168.1.100",
+    val port: String = "9996",
+    val path: String = "cam1",
+    val admin: String = "admin",
+    val password: String = "",
+    val start: String = "2026-12-19T20:00:00Z",
+    val duration: String = "600"
+)
+
+data class AppNetworkSettings(
+    val useTcp: Boolean = true,
+    val lowLatencyMode: Boolean = true,
+    val keepScreenOn: Boolean = true
+)
+
 data class ArchiveSegment(
     val start: String,
     val duration: String
 )
 
-// --- ХРАНИЛИЩЕ КАМЕР ---
+// --- ХРАНИЛИЩЕ НАСТРОЕК И КАМЕР ---
 
-class CameraStorage(context: Context) {
-    private val prefs = context.getSharedPreferences("cam_prefs", Context.MODE_PRIVATE)
+class AppStorage(context: Context) {
+    private val prefs = context.getSharedPreferences("cam_prefs_v2", Context.MODE_PRIVATE)
 
     fun loadCameras(): List<CameraItem> {
         val raw = prefs.getString("cameras_json", null) ?: return emptyList()
@@ -93,7 +135,8 @@ class CameraStorage(context: Context) {
                 CameraItem(
                     id = obj.getString("id"),
                     name = obj.getString("name"),
-                    rtspUrl = obj.getString("rtspUrl")
+                    rtspUrl = obj.getString("rtspUrl"),
+                    subRtspUrl = obj.optString("subRtspUrl", "")
                 )
             }
         } catch (e: Exception) {
@@ -108,9 +151,50 @@ class CameraStorage(context: Context) {
                 put("id", cam.id)
                 put("name", cam.name)
                 put("rtspUrl", cam.rtspUrl)
+                put("subRtspUrl", cam.subRtspUrl)
             })
         }
         prefs.edit().putString("cameras_json", arr.toString()).apply()
+    }
+
+    fun loadArchiveSettings(): ArchiveSettings {
+        return ArchiveSettings(
+            ip = prefs.getString("arch_ip", "192.168.1.100") ?: "192.168.1.100",
+            port = prefs.getString("arch_port", "9996") ?: "9996",
+            path = prefs.getString("arch_path", "cam1") ?: "cam1",
+            admin = prefs.getString("arch_admin", "admin") ?: "admin",
+            password = prefs.getString("arch_pass", "") ?: "",
+            start = prefs.getString("arch_start", "2026-12-19T20:00:00Z") ?: "2026-12-19T20:00:00Z",
+            duration = prefs.getString("arch_duration", "600") ?: "600"
+        )
+    }
+
+    fun saveArchiveSettings(s: ArchiveSettings) {
+        prefs.edit()
+            .putString("arch_ip", s.ip)
+            .putString("arch_port", s.port)
+            .putString("arch_path", s.path)
+            .putString("arch_admin", s.admin)
+            .putString("arch_pass", s.password)
+            .putString("arch_start", s.start)
+            .putString("arch_duration", s.duration)
+            .apply()
+    }
+
+    fun loadNetworkSettings(): AppNetworkSettings {
+        return AppNetworkSettings(
+            useTcp = prefs.getBoolean("net_tcp", true),
+            lowLatencyMode = prefs.getBoolean("net_low_latency", true),
+            keepScreenOn = prefs.getBoolean("keep_screen_on", true)
+        )
+    }
+
+    fun saveNetworkSettings(n: AppNetworkSettings) {
+        prefs.edit()
+            .putBoolean("net_tcp", n.useTcp)
+            .putBoolean("net_low_latency", n.lowLatencyMode)
+            .putBoolean("keep_screen_on", n.keepScreenOn)
+            .apply()
     }
 }
 
@@ -132,8 +216,20 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun MainAppScreen() {
     val context = LocalContext.current
+    val storage = remember { AppStorage(context) }
     var selectedTab by remember { mutableIntStateOf(0) }
     var showExitDialog by remember { mutableStateOf(false) }
+    var netSettings by remember { mutableStateOf(storage.loadNetworkSettings()) }
+
+    // Управление запретом выключения экрана
+    LaunchedEffect(netSettings.keepScreenOn) {
+        val window = (context as? Activity)?.window
+        if (netSettings.keepScreenOn) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 
     BackHandler {
         showExitDialog = true
@@ -159,8 +255,16 @@ fun MainAppScreen() {
     ) { paddingValues ->
         Box(modifier = Modifier.padding(paddingValues).fillMaxSize()) {
             when (selectedTab) {
-                0 -> LiveCamerasScreen(onRequestExit = { showExitDialog = true })
-                1 -> ArchiveScreen()
+                0 -> LiveCamerasScreen(
+                    storage = storage,
+                    netSettings = netSettings,
+                    onUpdateNetSettings = {
+                        netSettings = it
+                        storage.saveNetworkSettings(it)
+                    },
+                    onRequestExit = { showExitDialog = true }
+                )
+                1 -> ArchiveScreen(storage = storage)
             }
         }
     }
@@ -171,9 +275,7 @@ fun MainAppScreen() {
             title = { Text("Выход из приложения") },
             text = { Text("Вы действительно хотите закрыть программу?") },
             confirmButton = {
-                Button(onClick = {
-                    (context as? Activity)?.finish()
-                }) {
+                Button(onClick = { (context as? Activity)?.finish() }) {
                     Text("Закрыть")
                 }
             },
@@ -186,15 +288,20 @@ fun MainAppScreen() {
     }
 }
 
-// --- ЭКРАН 1: СЕТКА КАМЕР, СВОЙСТВА, ПОДТВЕРЖДЕНИЕ УДАЛЕНИЯ ---
+// --- ЭКРАН 1: СЕТКА КАМЕР, СОРТИРОВКА, РЕДАКТИРОВАНИЕ, ЗУМ, СКРИНШОТЫ ---
 
 @Composable
-fun LiveCamerasScreen(onRequestExit: () -> Unit) {
-    val context = LocalContext.current
-    val storage = remember { CameraStorage(context) }
+fun LiveCamerasScreen(
+    storage: AppStorage,
+    netSettings: AppNetworkSettings,
+    onUpdateNetSettings: (AppNetworkSettings) -> Unit,
+    onRequestExit: () -> Unit
+) {
     var cameras by remember { mutableStateOf(storage.loadCameras()) }
     var fullscreenCamera by remember { mutableStateOf<CameraItem?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
+    var cameraToEdit by remember { mutableStateOf<CameraItem?>(null) }
+    var showNetSettingsDialog by remember { mutableStateOf(false) }
     var gridColumns by remember { mutableIntStateOf(2) }
 
     var cameraToDelete by remember { mutableStateOf<CameraItem?>(null) }
@@ -210,9 +317,15 @@ fun LiveCamerasScreen(onRequestExit: () -> Unit) {
         Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
             RtspPlayerCard(
                 camera = cam,
+                index = 0,
+                totalCount = 1,
                 isFullscreen = true,
+                netSettings = netSettings,
                 onToggleFullscreen = { fullscreenCamera = null },
                 onShowInfo = { cameraForInfo = cam },
+                onEdit = { cameraToEdit = cam },
+                onMoveLeft = null,
+                onMoveRight = null,
                 onRequestDelete = null,
                 onStatsUpdate = { stats -> statsMap[cam.id] = stats }
             )
@@ -224,18 +337,24 @@ fun LiveCamerasScreen(onRequestExit: () -> Unit) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Камеры (${cameras.size})", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Text("Камеры (${cameras.size})", fontSize = 19.sp, fontWeight = FontWeight.Bold)
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { showNetSettingsDialog = true }) {
+                        Icon(Icons.Default.Tune, contentDescription = "Настройки потока")
+                    }
                     IconButton(onClick = { gridColumns = if (gridColumns == 2) 1 else 2 }) {
                         Icon(
                             if (gridColumns == 2) Icons.Default.ViewAgenda else Icons.Default.GridView,
                             contentDescription = "Сетка"
                         )
                     }
-                    Button(onClick = { showAddDialog = true }) {
-                        Icon(Icons.Default.Add, contentDescription = null)
+                    Button(
+                        onClick = { showAddDialog = true },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Добавить")
+                        Text("Добавить", fontSize = 13.sp)
                     }
                     IconButton(onClick = onRequestExit) {
                         Icon(Icons.Default.ExitToApp, contentDescription = "Выход")
@@ -254,12 +373,34 @@ fun LiveCamerasScreen(onRequestExit: () -> Unit) {
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(cameras, key = { it.id }) { cam ->
+                    itemsIndexed(cameras, key = { _, cam -> cam.id }) { index, cam ->
                         RtspPlayerCard(
                             camera = cam,
+                            index = index,
+                            totalCount = cameras.size,
                             isFullscreen = false,
+                            netSettings = netSettings,
                             onToggleFullscreen = { fullscreenCamera = cam },
                             onShowInfo = { cameraForInfo = cam },
+                            onEdit = { cameraToEdit = cam },
+                            onMoveLeft = if (index > 0) {
+                                {
+                                    val mutable = cameras.toMutableList()
+                                    val item = mutable.removeAt(index)
+                                    mutable.add(index - 1, item)
+                                    cameras = mutable
+                                    storage.saveCameras(mutable)
+                                }
+                            } else null,
+                            onMoveRight = if (index < cameras.size - 1) {
+                                {
+                                    val mutable = cameras.toMutableList()
+                                    val item = mutable.removeAt(index)
+                                    mutable.add(index + 1, item)
+                                    cameras = mutable
+                                    storage.saveCameras(mutable)
+                                }
+                            } else null,
                             onRequestDelete = { cameraToDelete = cam },
                             onStatsUpdate = { stats -> statsMap[cam.id] = stats }
                         )
@@ -269,11 +410,14 @@ fun LiveCamerasScreen(onRequestExit: () -> Unit) {
         }
     }
 
+    // Окно добавления новой камеры
     if (showAddDialog) {
-        AddCameraDialog(
+        CameraFormDialog(
+            title = "Добавить камеру MediaMTX",
+            initialCamera = null,
             onDismiss = { showAddDialog = false },
-            onAdd = { name, url ->
-                val updated = cameras + CameraItem(name = name, rtspUrl = url)
+            onSave = { name, mainUrl, subUrl ->
+                val updated = cameras + CameraItem(name = name, rtspUrl = mainUrl, subRtspUrl = subUrl)
                 cameras = updated
                 storage.saveCameras(updated)
                 showAddDialog = false
@@ -281,6 +425,85 @@ fun LiveCamerasScreen(onRequestExit: () -> Unit) {
         )
     }
 
+    // Окно редактирования существующей камеры
+    if (cameraToEdit != null) {
+        val editing = cameraToEdit!!
+        CameraFormDialog(
+            title = "Редактировать: ${editing.name}",
+            initialCamera = editing,
+            onDismiss = { cameraToEdit = null },
+            onSave = { name, mainUrl, subUrl ->
+                val updated = cameras.map {
+                    if (it.id == editing.id) it.copy(name = name, rtspUrl = mainUrl, subRtspUrl = subUrl) else it
+                }
+                cameras = updated
+                if (fullscreenCamera?.id == editing.id) {
+                    fullscreenCamera = updated.find { it.id == editing.id }
+                }
+                storage.saveCameras(updated)
+                cameraToEdit = null
+            }
+        )
+    }
+
+    // Окно настроек сети, транспорта и экрана
+    if (showNetSettingsDialog) {
+        AlertDialog(
+            onDismissRequest = { showNetSettingsDialog = false },
+            title = { Text("Настройки потока и экрана") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Протокол RTP поверх TCP", fontWeight = FontWeight.Medium)
+                            Text("Стабильнее через интернет, без рассыпания кадров", fontSize = 12.sp, color = Color.Gray)
+                        }
+                        Switch(
+                            checked = netSettings.useTcp,
+                            onCheckedChange = { onUpdateNetSettings(netSettings.copy(useTcp = it)) }
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Минимальная задержка (Wi-Fi)", fontWeight = FontWeight.Medium)
+                            Text("Буфер 0.3 сек вместо 2.5 сек", fontSize = 12.sp, color = Color.Gray)
+                        }
+                        Switch(
+                            checked = netSettings.lowLatencyMode,
+                            onCheckedChange = { onUpdateNetSettings(netSettings.copy(lowLatencyMode = it)) }
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Не выключать экран", fontWeight = FontWeight.Medium)
+                            Text("Дисплей остаётся активным во время просмотра", fontSize = 12.sp, color = Color.Gray)
+                        }
+                        Switch(
+                            checked = netSettings.keepScreenOn,
+                            onCheckedChange = { onUpdateNetSettings(netSettings.copy(keepScreenOn = it)) }
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { showNetSettingsDialog = false }) { Text("Готово") }
+            }
+        )
+    }
+
+    // Подтверждение удаления камеры
     if (cameraToDelete != null) {
         val target = cameraToDelete!!
         AlertDialog(
@@ -302,14 +525,12 @@ fun LiveCamerasScreen(onRequestExit: () -> Unit) {
                 }
             },
             dismissButton = {
-                TextButton(onClick = { cameraToDelete = null }) {
-                    Text("Отмена")
-                }
+                TextButton(onClick = { cameraToDelete = null }) { Text("Отмена") }
             }
         )
     }
 
-    // Всплывающее окно свойств камеры: разрешение, FPS, кодек, скорость приёма, адрес RTSP
+    // Свойства камеры (разрешение, FPS, кодек, битрейт, URL)
     if (cameraForInfo != null) {
         val infoCam = cameraForInfo!!
         val currentStats = statsMap[infoCam.id] ?: StreamStats()
@@ -328,10 +549,7 @@ fun LiveCamerasScreen(onRequestExit: () -> Unit) {
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Разрешение:", fontSize = 12.sp, color = Color.Gray)
                             Text(currentStats.resolution, fontSize = 15.sp, fontWeight = FontWeight.Bold)
@@ -342,10 +560,7 @@ fun LiveCamerasScreen(onRequestExit: () -> Unit) {
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Видеокодек:", fontSize = 12.sp, color = Color.Gray)
                             Text(currentStats.videoCodec, fontSize = 15.sp, fontWeight = FontWeight.Bold)
@@ -363,17 +578,24 @@ fun LiveCamerasScreen(onRequestExit: () -> Unit) {
                     HorizontalDivider()
 
                     Column {
-                        Text("Адрес RTSP:", fontSize = 12.sp, color = Color.Gray)
+                        Text("Основной поток (HD):", fontSize = 12.sp, color = Color.Gray)
                         SelectionContainer {
-                            Text(infoCam.rtspUrl, fontSize = 13.sp, color = Color(0xFF90CAF9))
+                            Text(infoCam.rtspUrl, fontSize = 12.sp, color = Color(0xFF90CAF9))
+                        }
+                    }
+
+                    if (infoCam.subRtspUrl.isNotBlank()) {
+                        Column {
+                            Text("Доп. поток для сетки (SD):", fontSize = 12.sp, color = Color.Gray)
+                            SelectionContainer {
+                                Text(infoCam.subRtspUrl, fontSize = 12.sp, color = Color(0xFFA5D6A7))
+                            }
                         }
                     }
                 }
             },
             confirmButton = {
-                Button(onClick = { cameraForInfo = null }) {
-                    Text("Закрыть")
-                }
+                Button(onClick = { cameraForInfo = null }) { Text("Закрыть") }
             }
         )
     }
@@ -393,18 +615,65 @@ fun formatCodecName(sampleMimeType: String?, codecs: String?): String {
     return if (!codecs.isNullOrBlank()) "$base [$codecs]" else base
 }
 
+// Поиск TextureView внутри PlayerView для захвата скриншота кадра
+fun findTextureView(view: View?): TextureView? {
+    if (view == null) return null
+    if (view is TextureView) return view
+    if (view is ViewGroup) {
+        for (i in 0 until view.childCount) {
+            val found = findTextureView(view.getChildAt(i))
+            if (found != null) return found
+        }
+    }
+    return null
+}
+
+fun saveBitmapToGallery(context: Context, bitmap: Bitmap, cameraName: String) {
+    val safeName = cameraName.replace(Regex("[^a-zA-Zа-яА-Я0-9_-]"), "_")
+    val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
+    val fileName = "CAM_${safeName}_$timeStamp.jpg"
+
+    try {
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/MediaMTX")
+            }
+        }
+        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        if (uri != null) {
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+            }
+            Toast.makeText(context, "Скриншот сохранён в Галерею ($fileName)", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(context, "Не удалось создать файл скриншота", Toast.LENGTH_SHORT).show()
+        }
+    } catch (e: Exception) {
+        Toast.makeText(context, "Ошибка сохранения скриншота: ${e.message}", Toast.LENGTH_SHORT).show()
+    }
+}
+
 @OptIn(UnstableApi::class)
 @Composable
 fun RtspPlayerCard(
     camera: CameraItem,
+    index: Int,
+    totalCount: Int,
     isFullscreen: Boolean,
+    netSettings: AppNetworkSettings,
     onToggleFullscreen: () -> Unit,
     onShowInfo: () -> Unit,
+    onEdit: () -> Unit,
+    onMoveLeft: (() -> Unit)?,
+    onMoveRight: (() -> Unit)?,
     onRequestDelete: (() -> Unit)?,
     onStatsUpdate: (StreamStats) -> Unit
 ) {
     val context = LocalContext.current
     var isMuted by remember { mutableStateOf(!isFullscreen) }
+    var forceHdInGrid by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf("Подключение...") }
     var reconnectTrigger by remember { mutableIntStateOf(0) }
 
@@ -413,13 +682,34 @@ fun RtspPlayerCard(
     var currentFps by remember { mutableFloatStateOf(0f) }
     var codecText by remember { mutableStateOf("Определяется...") }
 
-    val exoPlayer = remember(camera.rtspUrl) {
+    // Цифровой зум (pinch-to-zoom) в полноэкранном режиме
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+
+    // Выбор потока: в полном экране всегда HD, в сетке — SD (если задан и не включён ручной HD)
+    val hasSubStream = camera.subRtspUrl.isNotBlank()
+    val useSubStream = !isFullscreen && hasSubStream && !forceHdInGrid
+    val activeUrl = if (useSubStream) camera.subRtspUrl else camera.rtspUrl
+
+    val exoPlayer = remember(activeUrl, netSettings.useTcp, netSettings.lowLatencyMode) {
         val rtspFactory = RtspMediaSource.Factory()
-            .setForceUseRtpTcp(true)
+            .setForceUseRtpTcp(netSettings.useTcp)
             .setTimeoutMs(6000L)
+
+        val loadControl = if (netSettings.lowLatencyMode) {
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(300, 1000, 200, 300)
+                .build()
+        } else {
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(2000, 5000, 1000, 1500)
+                .build()
+        }
 
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(rtspFactory)
+            .setLoadControl(loadControl)
             .build()
     }
 
@@ -427,9 +717,9 @@ fun RtspPlayerCard(
         exoPlayer.volume = if (isMuted) 0f else 1f
     }
 
-    LaunchedEffect(camera.rtspUrl, reconnectTrigger) {
+    LaunchedEffect(activeUrl, reconnectTrigger) {
         statusText = "Подключение..."
-        exoPlayer.setMediaItem(MediaItem.fromUri(camera.rtspUrl))
+        exoPlayer.setMediaItem(MediaItem.fromUri(activeUrl))
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
     }
@@ -463,7 +753,7 @@ fun RtspPlayerCard(
         }
     }
 
-    // Периодический подсчёт скорости приёма, FPS и определение видеокодека
+    // Телеметрия (FPS, кодек, скорость приёма)
     LaunchedEffect(exoPlayer, statusText) {
         val uid = Process.myUid()
         var prevRxBytes = TrafficStats.getUidRxBytes(uid)
@@ -482,8 +772,6 @@ fun RtspPlayerCard(
             }
 
             val counters = exoPlayer.videoDecoderCounters
-
-            // Расчёт FPS: реальная частота отрисованных кадров декодером, либо frameRate из заголовка потока
             val renderedFrames = counters?.renderedOutputBufferCount ?: prevRenderedFrames
             val deltaFrames = maxOf(0, renderedFrames - prevRenderedFrames)
             prevRenderedFrames = renderedFrames
@@ -496,7 +784,6 @@ fun RtspPlayerCard(
                 else -> currentFps
             }
 
-            // Расчёт битрейта (скорости приёма): из заголовка потока или по реальному сетевому трафику приложения
             val videoBitrate = videoFormat?.bitrate ?: -1
             val audioBitrate = exoPlayer.audioFormat?.bitrate ?: 0
             val currentRxBytes = TrafficStats.getUidRxBytes(uid)
@@ -516,7 +803,6 @@ fun RtspPlayerCard(
         }
     }
 
-    // Автопереподключение каждые 3 секунды при обрыве связи
     LaunchedEffect(statusText) {
         if (statusText.contains("Обрыв") || statusText.contains("завершён")) {
             delay(3000)
@@ -525,80 +811,148 @@ fun RtspPlayerCard(
     }
 
     Card(
-        modifier = if (isFullscreen) Modifier.fillMaxSize() else Modifier.fillMaxWidth().height(230.dp)
+        modifier = if (isFullscreen) Modifier.fillMaxSize() else Modifier.fillMaxWidth().height(235.dp)
     ) {
         Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+            val zoomModifier = if (isFullscreen) {
+                Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            val newScale = (scale * zoom).coerceIn(1f, 5f)
+                            scale = newScale
+                            offset = if (newScale == 1f) Offset.Zero else offset + pan
+                        }
+                    }
+                    .graphicsLayer(
+                        scaleX = scale,
+                        scaleY = scale,
+                        translationX = offset.x,
+                        translationY = offset.y
+                    )
+            } else {
+                Modifier.fillMaxSize().clickable { onToggleFullscreen() }
+            }
+
             AndroidView(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
                         player = exoPlayer
                         useController = false
+                        // Используем TextureView (surface_type = texture_view программно через default), чтобы работал скриншот
                         layoutParams = FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT
                         )
-                    }
+                    }.also { playerViewRef = it }
                 },
-                modifier = Modifier.fillMaxSize().clickable { onToggleFullscreen() }
+                modifier = zoomModifier
             )
 
-            // Верхняя панель: название, статус, кнопка свойств (i) и удаления
+            // Верхняя панель: название, статус, сортировка, редактирование, свойства (i), удаление
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color.Black.copy(alpha = 0.6f))
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .padding(horizontal = 6.dp, vertical = 4.dp)
                     .align(Alignment.TopCenter),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(camera.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Text(camera.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
                     Text(
                         statusText,
                         color = if (statusText == "В эфире") Color(0xFF4CAF50) else Color(0xFFFFB74D),
-                        fontSize = 11.sp
+                        fontSize = 10.sp
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onShowInfo, modifier = Modifier.size(30.dp)) {
+                    if (onMoveLeft != null) {
+                        IconButton(onClick = onMoveLeft, modifier = Modifier.size(26.dp)) {
+                            Icon(Icons.Default.KeyboardArrowLeft, contentDescription = "Влево", tint = Color.White)
+                        }
+                    }
+                    if (onMoveRight != null) {
+                        IconButton(onClick = onMoveRight, modifier = Modifier.size(26.dp)) {
+                            Icon(Icons.Default.KeyboardArrowRight, contentDescription = "Вправо", tint = Color.White)
+                        }
+                    }
+                    IconButton(onClick = onEdit, modifier = Modifier.size(26.dp)) {
+                        Icon(Icons.Default.Edit, contentDescription = "Изменить", tint = Color.White)
+                    }
+                    IconButton(onClick = onShowInfo, modifier = Modifier.size(26.dp)) {
                         Icon(Icons.Default.Info, contentDescription = "Свойства", tint = Color.White)
                     }
                     if (onRequestDelete != null) {
-                        IconButton(onClick = onRequestDelete, modifier = Modifier.size(30.dp)) {
+                        IconButton(onClick = onRequestDelete, modifier = Modifier.size(26.dp)) {
                             Icon(Icons.Default.Delete, contentDescription = "Удалить", tint = Color.LightGray)
                         }
                     }
                 }
             }
 
-            // Нижняя панель: краткая телеметрия (разрешение, FPS, битрейт) + кнопки звука и полного экрана
+            // Нижняя панель: телеметрия + HD/SD + Скриншот + Звук + Полный экран
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.BottomCenter)
-                    .background(Color.Black.copy(alpha = 0.6f))
-                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 val fpsLabel = if (currentFps > 0f) " • ${currentFps.toInt()} FPS" else ""
-                val rateLabel = if (bitrateKbps > 0) " • $bitrateKbps кбит/с" else ""
                 Text(
-                    text = "$resolutionText$fpsLabel$rateLabel",
+                    text = "$resolutionText$fpsLabel",
                     color = Color.LightGray,
-                    fontSize = 11.sp,
-                    modifier = Modifier.weight(1f)
+                    fontSize = 10.sp,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1
                 )
-                Row {
-                    IconButton(onClick = { isMuted = !isMuted }, modifier = Modifier.size(32.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (hasSubStream && !isFullscreen) {
+                        TextButton(
+                            onClick = { forceHdInGrid = !forceHdInGrid },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                            modifier = Modifier.height(28.dp)
+                        ) {
+                            Text(
+                                if (useSubStream) "SD" else "HD",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (useSubStream) Color(0xFFFFB74D) else Color(0xFF4CAF50)
+                            )
+                        }
+                    }
+                    if (isFullscreen && scale > 1.05f) {
+                        IconButton(onClick = { scale = 1f; offset = Offset.Zero }, modifier = Modifier.size(30.dp)) {
+                            Icon(Icons.Default.ZoomOutMap, contentDescription = "Сброс зума", tint = Color.White)
+                        }
+                    }
+                    // Кнопка скриншота в галерею
+                    IconButton(
+                        onClick = {
+                            val tex = findTextureView(playerViewRef)
+                            val bmp = tex?.bitmap
+                            if (bmp != null) {
+                                saveBitmapToGallery(context, bmp, camera.name)
+                            } else {
+                                Toast.makeText(context, "Дождитесь загрузки видео для скриншота", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(Icons.Default.PhotoCamera, contentDescription = "Скриншот", tint = Color.White)
+                    }
+                    IconButton(onClick = { isMuted = !isMuted }, modifier = Modifier.size(30.dp)) {
                         Icon(
                             if (isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
                             contentDescription = "Звук",
                             tint = Color.White
                         )
                     }
-                    IconButton(onClick = onToggleFullscreen, modifier = Modifier.size(32.dp)) {
+                    IconButton(onClick = onToggleFullscreen, modifier = Modifier.size(30.dp)) {
                         Icon(
                             if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
                             contentDescription = "Экран",
@@ -611,60 +965,112 @@ fun RtspPlayerCard(
     }
 }
 
+// Универсальный диалог добавления и редактирования камеры (основной + доп. поток)
 @Composable
-fun AddCameraDialog(onDismiss: () -> Unit, onAdd: (String, String) -> Unit) {
-    var name by remember { mutableStateOf("Камера 1") }
-    var ip by remember { mutableStateOf("192.168.1.100") }
-    var port by remember { mutableStateOf("8554") }
-    var path by remember { mutableStateOf("cam1") }
-    var user by remember { mutableStateOf("admin") }
-    var pass by remember { mutableStateOf("") }
-    var fullUrl by remember { mutableStateOf("rtsp://admin:@192.168.1.100:8554/cam1") }
+fun CameraFormDialog(
+    title: String,
+    initialCamera: CameraItem?,
+    onDismiss: () -> Unit,
+    onSave: (name: String, mainUrl: String, subUrl: String) -> Unit
+) {
+    // Разбираем существующий URL при редактировании, если он передан
+    val parsed = remember(initialCamera) {
+        if (initialCamera == null) null
+        else try {
+            val uri = URI(initialCamera.rtspUrl)
+            val userInfo = uri.userInfo ?: ""
+            val user = if (userInfo.contains(":")) URLDecoder.decode(userInfo.substringBefore(":"), "UTF-8") else userInfo
+            val pass = if (userInfo.contains(":")) URLDecoder.decode(userInfo.substringAfter(":"), "UTF-8") else ""
+            val host = uri.host ?: "192.168.1.100"
+            val port = if (uri.port > 0) uri.port.toString() else "8554"
+            val path = uri.path?.removePrefix("/") ?: "cam1"
+            listOf(host, port, path, user, pass)
+        } catch (e: Exception) {
+            null
+        }
+    }
 
-    LaunchedEffect(ip, port, path, user, pass) {
+    var name by remember { mutableStateOf(initialCamera?.name ?: "Камера 1") }
+    var ip by remember { mutableStateOf(parsed?.get(0) ?: "192.168.1.100") }
+    var port by remember { mutableStateOf(parsed?.get(1) ?: "8554") }
+    var path by remember { mutableStateOf(parsed?.get(2) ?: "cam1") }
+    var subPath by remember { mutableStateOf("") }
+    var user by remember { mutableStateOf(parsed?.get(3) ?: "admin") }
+    var pass by remember { mutableStateOf(parsed?.get(4) ?: "") }
+
+    var fullMainUrl by remember { mutableStateOf(initialCamera?.rtspUrl ?: "rtsp://admin:@192.168.1.100:8554/cam1") }
+    var fullSubUrl by remember { mutableStateOf(initialCamera?.subRtspUrl ?: "") }
+    var isInitialized by remember { mutableStateOf(initialCamera != null) }
+
+    LaunchedEffect(ip, port, path, subPath, user, pass) {
+        if (isInitialized) {
+            isInitialized = false
+            return@LaunchedEffect
+        }
         val creds = if (user.isNotBlank()) {
             val encodedUser = try { URLEncoder.encode(user.trim(), "UTF-8") } catch (e: Exception) { user.trim() }
             val encodedPass = try { URLEncoder.encode(pass, "UTF-8") } catch (e: Exception) { pass }
             "$encodedUser:$encodedPass@"
         } else ""
-        fullUrl = "rtsp://$creds${ip.trim()}:${port.trim()}/${path.trim()}"
+        fullMainUrl = "rtsp://$creds${ip.trim()}:${port.trim()}/${path.trim()}"
+        fullSubUrl = if (subPath.isNotBlank()) {
+            "rtsp://$creds${ip.trim()}:${port.trim()}/${subPath.trim()}"
+        } else ""
     }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Добавить камеру MediaMTX") },
+        title = { Text(title) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Название") }, singleLine = true)
+                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Название камеры") }, singleLine = true)
                 OutlinedTextField(value = ip, onValueChange = { ip = it }, label = { Text("IP вашего ПК") }, singleLine = true)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = port, onValueChange = { port = it }, label = { Text("RTSP порт") }, modifier = Modifier.weight(1f), singleLine = true)
-                    OutlinedTextField(value = path, onValueChange = { path = it }, label = { Text("Путь (path)") }, modifier = Modifier.weight(1f), singleLine = true)
+                    OutlinedTextField(value = path, onValueChange = { path = it }, label = { Text("Путь HD (path)") }, modifier = Modifier.weight(1f), singleLine = true)
                 }
-                OutlinedTextField(value = user, onValueChange = { user = it }, label = { Text("Логин (admin)") }, singleLine = true)
                 OutlinedTextField(
-                    value = pass,
-                    onValueChange = { pass = it },
-                    label = { Text("Пароль") },
-                    visualTransformation = PasswordVisualTransformation(),
+                    value = subPath,
+                    onValueChange = { subPath = it },
+                    label = { Text("Доп. путь SD для сетки (необязательно)") },
                     singleLine = true
                 )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = user, onValueChange = { user = it }, label = { Text("Логин") }, modifier = Modifier.weight(1f), singleLine = true)
+                    OutlinedTextField(
+                        value = pass,
+                        onValueChange = { pass = it },
+                        label = { Text("Пароль") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.weight(1f),
+                        singleLine = true
+                    )
+                }
                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                 OutlinedTextField(
-                    value = fullUrl,
-                    onValueChange = { fullUrl = it },
-                    label = { Text("Полный RTSP-путь") },
+                    value = fullMainUrl,
+                    onValueChange = { fullMainUrl = it },
+                    label = { Text("Полный RTSP-путь (HD)") },
                     textStyle = LocalTextStyle.current.copy(fontSize = 12.sp),
-                    maxLines = 3
+                    maxLines = 2
                 )
+                if (fullSubUrl.isNotBlank()) {
+                    OutlinedTextField(
+                        value = fullSubUrl,
+                        onValueChange = { fullSubUrl = it },
+                        label = { Text("Полный RTSP-путь (SD)") },
+                        textStyle = LocalTextStyle.current.copy(fontSize = 12.sp),
+                        maxLines = 2
+                    )
+                }
             }
         },
         confirmButton = {
             Button(onClick = {
-                onAdd(name.ifBlank { path }, fullUrl.trim())
+                onSave(name.ifBlank { path }, fullMainUrl.trim(), fullSubUrl.trim())
             }) {
                 Text("Сохранить")
             }
@@ -675,42 +1081,58 @@ fun AddCameraDialog(onDismiss: () -> Unit, onAdd: (String, String) -> Unit) {
     )
 }
 
-// --- ЭКРАН 2: АРХИВ MEDIAMTX ---
+// --- ЭКРАН 2: АРХИВ MEDIAMTX (СОХРАНЕНИЕ ПОЛЕЙ, КАЛЕНДАРЬ, СКОРОСТЬ, СКАЧИВАНИЕ MP4) ---
 
 @OptIn(UnstableApi::class)
 @Composable
-fun ArchiveScreen() {
+fun ArchiveScreen(storage: AppStorage) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var ip by remember { mutableStateOf("192.168.1.100") }
-    var port by remember { mutableStateOf("9996") }
-    var path by remember { mutableStateOf("cam1") }
-    var admin by remember { mutableStateOf("admin") }
-    var password by remember { mutableStateOf("") }
-    var start by remember { mutableStateOf("2026-12-19T20:00:00Z") }
-    var duration by remember { mutableStateOf("600") }
+    val savedCameras = remember { storage.loadCameras() }
+    val initialSettings = remember { storage.loadArchiveSettings() }
 
+    var ip by remember { mutableStateOf(initialSettings.ip) }
+    var port by remember { mutableStateOf(initialSettings.port) }
+    var path by remember { mutableStateOf(initialSettings.path) }
+    var admin by remember { mutableStateOf(initialSettings.admin) }
+    var password by remember { mutableStateOf(initialSettings.password) }
+    var start by remember { mutableStateOf(initialSettings.start) }
+    var duration by remember { mutableStateOf(initialSettings.duration) }
+
+    var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var segments by remember { mutableStateOf<List<ArchiveSegment>>(emptyList()) }
     var infoMessage by remember { mutableStateOf("") }
     var currentPlayUrl by remember { mutableStateOf<String?>(null) }
 
+    // Автосохранение параметров архива при любом изменении
+    LaunchedEffect(ip, port, path, admin, password, start, duration) {
+        storage.saveArchiveSettings(ArchiveSettings(ip, port, path, admin, password, start, duration))
+    }
+
     val archivePlayer = remember {
         ExoPlayer.Builder(context).build()
+    }
+
+    LaunchedEffect(playbackSpeed) {
+        archivePlayer.setPlaybackSpeed(playbackSpeed)
     }
 
     DisposableEffect(Unit) {
         onDispose { archivePlayer.release() }
     }
 
-    fun playArchiveSegment() {
+    fun buildGetUrl(): String {
         val cleanIp = ip.trim()
         val cleanPort = port.trim()
         val encodedPath = URLEncoder.encode(path.trim(), "UTF-8")
         val encodedStart = URLEncoder.encode(start.trim(), "UTF-8")
         val cleanDuration = duration.trim()
+        return "http://$cleanIp:$cleanPort/get?path=$encodedPath&start=$encodedStart&duration=$cleanDuration"
+    }
 
-        val url = "http://$cleanIp:$cleanPort/get?path=$encodedPath&start=$encodedStart&duration=$cleanDuration"
+    fun playArchiveSegment() {
+        val url = buildGetUrl()
         currentPlayUrl = url
 
         val headers = mutableMapOf<String, String>()
@@ -727,8 +1149,58 @@ fun ArchiveScreen() {
             .createMediaSource(MediaItem.fromUri(url))
 
         archivePlayer.setMediaSource(mediaSource)
+        archivePlayer.setPlaybackSpeed(playbackSpeed)
         archivePlayer.prepare()
         archivePlayer.playWhenReady = true
+    }
+
+    fun downloadArchiveSegment() {
+        try {
+            val url = buildGetUrl()
+            val safeFileTime = start.trim().replace(":", "-").replace("T", "_").replace("Z", "")
+            val fileName = "MediaMTX_${path.trim()}_$safeFileTime.mp4"
+
+            val request = DownloadManager.Request(Uri.parse(url)).apply {
+                setTitle("Архив: ${path.trim()}")
+                setDescription("Скачивание записи ($start)")
+                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                if (admin.isNotBlank()) {
+                    val auth = "Basic " + Base64.encodeToString("${admin.trim()}:$password".toByteArray(), Base64.NO_WRAP)
+                    addRequestHeader("Authorization", auth)
+                }
+            }
+            val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            dm.enqueue(request)
+            Toast.makeText(context, "Скачивание начато в папку Загрузки: $fileName", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            Toast.makeText(context, "Ошибка скачивания: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun openDateTimePicker() {
+        val cal = Calendar.getInstance()
+        DatePickerDialog(
+            context,
+            { _, year, month, dayOfMonth ->
+                TimePickerDialog(
+                    context,
+                    { _, hourOfDay, minute ->
+                        cal.set(year, month, dayOfMonth, hourOfDay, minute, 0)
+                        val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                            timeZone = TimeZone.getTimeZone("UTC")
+                        }
+                        start = isoFormat.format(cal.time)
+                    },
+                    cal.get(Calendar.HOUR_OF_DAY),
+                    cal.get(Calendar.MINUTE),
+                    true
+                ).show()
+            },
+            cal.get(Calendar.YEAR),
+            cal.get(Calendar.MONTH),
+            cal.get(Calendar.DAY_OF_MONTH)
+        ).show()
     }
 
     Column(
@@ -740,6 +1212,37 @@ fun ArchiveScreen() {
     ) {
         Text("Архив сервера MediaMTX", fontSize = 20.sp, fontWeight = FontWeight.Bold)
 
+        // Быстрая подстановка параметров из сохранённых камер
+        if (savedCameras.isNotEmpty()) {
+            Text("Подставить из моих камер:", fontSize = 12.sp, color = Color.Gray)
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                savedCameras.forEach { cam ->
+                    AssistChip(
+                        onClick = {
+                            try {
+                                val uri = URI(cam.rtspUrl)
+                                if (!uri.host.isNullOrBlank()) ip = uri.host
+                                val camPath = uri.path?.removePrefix("/")
+                                if (!camPath.isNullOrBlank()) path = camPath
+                                val uInfo = uri.userInfo
+                                if (!uInfo.isNullOrBlank()) {
+                                    admin = URLDecoder.decode(uInfo.substringBefore(":"), "UTF-8")
+                                    if (uInfo.contains(":")) {
+                                        password = URLDecoder.decode(uInfo.substringAfter(":"), "UTF-8")
+                                    }
+                                }
+                            } catch (_: Exception) { }
+                        },
+                        label = { Text(cam.name) }
+                    )
+                }
+            }
+        }
+
+        // Видеоплеер архива + выбор скорости воспроизведения
         if (currentPlayUrl != null) {
             Box(
                 modifier = Modifier
@@ -756,6 +1259,23 @@ fun ArchiveScreen() {
                     },
                     modifier = Modifier.fillMaxSize()
                 )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Скорость:", fontSize = 13.sp, color = Color.Gray)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(1.0f, 2.0f, 4.0f).forEach { spd ->
+                        FilterChip(
+                            selected = playbackSpeed == spd,
+                            onClick = { playbackSpeed = spd },
+                            label = { Text("${spd.toInt()}x") }
+                        )
+                    }
+                }
             }
         }
 
@@ -802,13 +1322,18 @@ fun ArchiveScreen() {
             singleLine = true
         )
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
                 value = start,
                 onValueChange = { start = it },
                 label = { Text("start (ISO время)") },
                 modifier = Modifier.weight(2f),
-                singleLine = true
+                singleLine = true,
+                trailingIcon = {
+                    IconButton(onClick = { openDateTimePicker() }) {
+                        Icon(Icons.Default.CalendarMonth, contentDescription = "Выбрать дату и время")
+                    }
+                }
             )
             OutlinedTextField(
                 value = duration,
@@ -826,23 +1351,32 @@ fun ArchiveScreen() {
             ) {
                 Icon(Icons.Default.PlayArrow, contentDescription = null)
                 Spacer(Modifier.width(4.dp))
-                Text("Воспроизвести")
+                Text("Смотреть")
             }
 
             OutlinedButton(
-                onClick = {
-                    scope.launch {
-                        infoMessage = "Загрузка списка записей..."
-                        segments = fetchMediaMtxSegments(ip.trim(), port.trim(), path.trim(), admin.trim(), password)
-                        infoMessage = if (segments.isEmpty()) "Записи не найдены или ошибка доступа" else "Найдено записей: ${segments.size}"
-                    }
-                },
+                onClick = { downloadArchiveSegment() },
                 modifier = Modifier.weight(1f)
             ) {
-                Icon(Icons.Default.Refresh, contentDescription = null)
+                Icon(Icons.Default.Download, contentDescription = null)
                 Spacer(Modifier.width(4.dp))
-                Text("Список с ПК")
+                Text("Скачать MP4")
             }
+        }
+
+        OutlinedButton(
+            onClick = {
+                scope.launch {
+                    infoMessage = "Загрузка списка записей..."
+                    segments = fetchMediaMtxSegments(ip.trim(), port.trim(), path.trim(), admin.trim(), password)
+                    infoMessage = if (segments.isEmpty()) "Записи не найдены или ошибка доступа" else "Найдено записей: ${segments.size}"
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(Icons.Default.Refresh, contentDescription = null)
+            Spacer(Modifier.width(6.dp))
+            Text("Загрузить список доступных записей с ПК")
         }
 
         if (infoMessage.isNotEmpty()) {
@@ -864,9 +1398,16 @@ fun ArchiveScreen() {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("Начало: ${seg.start}", fontWeight = FontWeight.Medium, fontSize = 14.sp)
                         Text("Длительность: ${seg.duration} сек.", color = Color.Gray, fontSize = 12.sp)
+                    }
+                    IconButton(onClick = {
+                        start = seg.start
+                        duration = seg.duration
+                        downloadArchiveSegment()
+                    }) {
+                        Icon(Icons.Default.Download, contentDescription = "Скачать")
                     }
                     Icon(Icons.Default.PlayCircle, contentDescription = "Играть")
                 }
