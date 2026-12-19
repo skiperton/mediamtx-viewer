@@ -365,8 +365,16 @@ fun AddCameraDialog(onDismiss: () -> Unit, onAdd: (String, String) -> Unit) {
     var port by remember { mutableStateOf("8554") }
     var path by remember { mutableStateOf("cam1") }
     var user by remember { mutableStateOf("admin") }
-    var pass by remember { mutableStateOf("") }
-
+    var pass by remember { mutableStateOf("")  }
+// Автоматически пересобираем полный RTSP URL при изменении любого поля
+    LaunchedEffect(ip, port, path, user, pass) {
+        val creds = if (user.isNotBlank()) {
+            val encodedUser = try { URLEncoder.encode(user.trim(), "UTF-8") } catch (e: Exception) { user.trim() }
+            val encodedPass = try { URLEncoder.encode(pass, "UTF-8") } catch (e: Exception) { pass }
+            "$encodedUser:$encodedPass@"
+        } else ""
+        fullUrl = "rtsp://$creds${ip.trim()}:${port.trim()}/${path.trim()}"
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Добавить камеру MediaMTX") },
