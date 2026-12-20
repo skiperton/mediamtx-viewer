@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class, androidx.media3.common.util.UnstableApi::class)
+
 package com.example.camviewer
 
 import android.app.Activity
@@ -19,7 +21,6 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -54,7 +55,6 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
-import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
@@ -627,7 +627,6 @@ fun saveBitmapToGallery(context: Context, bitmap: Bitmap, cameraName: String) {
     }
 }
 
-@OptIn(UnstableApi::class)
 @Composable
 fun RtspPlayerCard(
     camera: CameraItem,
@@ -1070,7 +1069,6 @@ fun CameraEditDialog(
 
 // --- ЭКРАН 2: АРХИВ MEDIAMTX (СОХРАНЕНИЕ ФОРМЫ, MATERIAL3 КАЛЕНДАРЬ И СКАЧИВАНИЕ MP4) ---
 
-@OptIn(UnstableApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun ArchiveScreen(storage: AppStorage) {
     val context = LocalContext.current
