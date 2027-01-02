@@ -89,13 +89,27 @@ fun ArchiveScreen(storage: AppStorage) {
 
     var showDatePicker by remember { mutableStateOf(false) }
     var showTimePicker by remember { mutableStateOf(false) }
-    val datePickerState = rememberDatePickerState(initialSelectedDateMillis = System.currentTimeMillis())
+
+    val selectedDateMillisFromInput = remember(dateInput) {
+        try {
+            val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            fmt.parse(dateInput.trim())?.time ?: System.currentTimeMillis()
+        } catch (_: Exception) {
+            System.currentTimeMillis()
+        }
+    }
+
+    val datePickerState = rememberDatePickerState(
+        initialSelectedDateMillis = selectedDateMillisFromInput,
+        initialDisplayedMonthMillis = selectedDateMillisFromInput
+    )
     val timePickerState = rememberTimePickerState(
         initialHour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY),
         initialMinute = Calendar.getInstance().get(Calendar.MINUTE),
         is24Hour = true
     )
-
     LaunchedEffect(dateInput, timeInput) {
         try {
             val normalizedTime = if (timeInput.trim().length == 5) "${timeInput.trim()}:00" else timeInput.trim()
@@ -150,6 +164,7 @@ fun ArchiveScreen(storage: AppStorage) {
         archivePlayer.playbackParameters = PlaybackParameters(playbackSpeed)
         archivePlayer.playWhenReady = true
     }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -192,7 +207,6 @@ fun ArchiveScreen(storage: AppStorage) {
                 }
             }
         }
-
         if (currentPlayUrl != null) {
             Box(modifier = Modifier.fillMaxWidth().height(220.dp).background(Color.Black)) {
                 AndroidView(
@@ -233,7 +247,11 @@ fun ArchiveScreen(storage: AppStorage) {
                 modifier = Modifier.weight(1f),
                 singleLine = true,
                 trailingIcon = {
-                    IconButton(onClick = { showDatePicker = true }) {
+                    IconButton(onClick = {
+                        datePickerState.selectedDateMillis = selectedDateMillisFromInput
+                        datePickerState.displayedMonthMillis = selectedDateMillisFromInput
+                        showDatePicker = true
+                    }) {
                         Icon(Icons.Default.CalendarMonth, contentDescription = "Выбрать дату")
                     }
                 }
@@ -263,8 +281,25 @@ fun ArchiveScreen(storage: AppStorage) {
                 onClick = {
                     scope.launch {
                         infoMessage = "Загрузка списка записей..."
-                        segments = fetchMediaMtxSegments(ip.trim(), port.trim(), path.trim(), admin.trim(), password)
-                        infoMessage = if (segments.isEmpty()) "Записи не найдены или ошибка доступа" else "Найдено записей: ${segments.size}"
+                        val loaded = fetchMediaMtxSegments(ip.trim(), port.trim(), path.trim(), admin.trim(), password)
+                        segments = loaded
+                        if (loaded.isEmpty()) {
+                            infoMessage = "Записи не найдены или ошибка доступа"
+                        } else {
+                            infoMessage = "Найдено записей: ${loaded.size}"
+                            try {
+                                val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                                    timeZone = TimeZone.getTimeZone("UTC")
+                                }
+                                val latestDate = isoFormat.parse(loaded.first().start)
+                                if (latestDate != null) {
+                                    dateInput = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(latestDate)
+                                    timeInput = SimpleDateFormat("HH:mm:ss", Locale.US).format(latestDate)
+                                    datePickerState.selectedDateMillis = latestDate.time
+                                    datePickerState.displayedMonthMillis = latestDate.time
+                                }
+                            } catch (_: Exception) {}
+                        }
                     }
                 },
                 modifier = Modifier.weight(1f)
@@ -438,3 +473,4 @@ suspend fun fetchMediaMtxSegments(
         emptyList()
     }
 }
+
