@@ -560,11 +560,11 @@ fun formatCodecName(sampleMimeType: String?, codecs: String?): String {
     return if (!codecs.isNullOrBlank() && base != "Определяется...") "$base [$codecs]" else base
 }
 
-inline fun <reified T : View> findViewOfType(view: View?): T? {
-    if (view is T) return view
+fun <T : View> findViewOfType(view: View?, clazz: Class<T>): T? {
+    if (clazz.isInstance(view)) return clazz.cast(view)
     if (view is ViewGroup) {
         for (i in 0 until view.childCount) {
-            val found = findViewOfType<T>(view.getChildAt(i))
+            val found = findViewOfType(view.getChildAt(i), clazz)
             if (found != null) return found
         }
     }
@@ -580,13 +580,22 @@ fun capturePlayerScreenshot(
         return
     }
 
-    val textureView = findViewOfType<TextureView>(playerView)
+fun capturePlayerScreenshot(
+    playerView: PlayerView?,
+    onResult: (Bitmap?) -> Unit
+) {
+    if (playerView == null) {
+        onResult(null)
+        return
+    }
+
+    val textureView = findViewOfType(playerView, TextureView::class.java)
     if (textureView != null) {
         onResult(textureView.bitmap)
         return
     }
 
-    val surfaceView = findViewOfType<SurfaceView>(playerView)
+    val surfaceView = findViewOfType(playerView, SurfaceView::class.java)
     if (surfaceView != null && surfaceView.holder.surface.isValid && surfaceView.width > 0 && surfaceView.height > 0) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             val bitmap = Bitmap.createBitmap(surfaceView.width, surfaceView.height, Bitmap.Config.ARGB_8888)
@@ -615,6 +624,7 @@ fun capturePlayerScreenshot(
         onResult(null)
     }
 }
+
 
 suspend fun saveBitmapToGalleryAsync(context: Context, bitmap: Bitmap, cameraName: String) {
     val message = withContext(Dispatchers.IO) {
