@@ -6,12 +6,16 @@ import android.app.Activity
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
-import android.net.TrafficStats
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.util.Base64
+import android.view.PixelCopy
+import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
@@ -60,6 +64,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.rtsp.RtspMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -79,9 +84,15 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
-// --- МОДЕЛИ ДАННЫХ ---
-
+private val sharedHttpClient: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+}
 data class CameraItem(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
@@ -117,8 +128,6 @@ data class ArchiveFormState(
     val start: String = "2026-12-20T12:00:00Z",
     val duration: String = "600"
 )
-
-// --- ХРАНИЛИЩЕ НАСТРОЕК И КАМЕР ---
 
 class AppStorage(context: Context) {
     private val prefs = context.getSharedPreferences("cam_prefs_v2", Context.MODE_PRIVATE)
@@ -194,9 +203,6 @@ class AppStorage(context: Context) {
             .apply()
     }
 }
-
-// --- ГЛАВНАЯ АКТИВНОСТЬ ---
-
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -284,9 +290,6 @@ fun MainAppScreen() {
         }
     }
 }
-
-// --- ЭКРАН 1: СЕТКА КАМЕР, ПОЛНЫЙ ЭКРАН И СВОЙСТВА ---
-
 @Composable
 fun LiveCamerasScreen(
     storage: AppStorage,
@@ -310,7 +313,6 @@ fun LiveCamerasScreen(
         fullscreenCamera = null
     }
 
-    // Диалог подтверждения удаления камеры
     if (cameraToDelete != null) {
         val cam = cameraToDelete!!
         AlertDialog(
@@ -333,14 +335,11 @@ fun LiveCamerasScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { cameraToDelete = null }) {
-                    Text("Отмена")
-                }
+                TextButton(onClick = { cameraToDelete = null }) { Text("Отмена") }
             }
         )
     }
 
-    // Диалог свойств камеры
     if (infoCamera != null) {
         val cam = infoCamera!!
         val st = statsMap[cam.id] ?: StreamStats(rtspUrl = cam.rtspUrl)
@@ -354,16 +353,12 @@ fun LiveCamerasScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Разрешение видео:", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color.Gray)
                     Text(st.resolution, fontSize = 16.sp)
-
                     Text("Видеокодек:", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color.Gray)
                     Text(st.codec, fontSize = 16.sp)
-
                     Text("Частота кадров (FPS):", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color.Gray)
                     Text(fpsText, fontSize = 16.sp)
-
-                    Text("Скорость приёма потока:", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color.Gray)
+                    Text("Скорость потока (оценка):", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color.Gray)
                     Text("${st.bitrateKbps} кбит/с ($mbps Мбит/с)", fontSize = 16.sp)
-
                     Text("Адрес RTSP:", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color.Gray)
                     SelectionContainer {
                         Text(st.rtspUrl.ifBlank { cam.rtspUrl }, fontSize = 12.sp, color = Color(0xFF90CAF9))
@@ -371,14 +366,11 @@ fun LiveCamerasScreen(
                 }
             },
             confirmButton = {
-                Button(onClick = { infoCamera = null }) {
-                    Text("Закрыть")
-                }
+                Button(onClick = { infoCamera = null }) { Text("Закрыть") }
             }
         )
     }
 
-    // Диалог общих настроек (TCP/UDP, задержка, экран)
     if (showSettingsDialog) {
         AlertDialog(
             onDismissRequest = { showSettingsDialog = false },
@@ -394,12 +386,8 @@ fun LiveCamerasScreen(
                             Text("Транспорт RTP поверх TCP", fontWeight = FontWeight.Medium)
                             Text("Надёжнее против рассыпания кадров", fontSize = 12.sp, color = Color.Gray)
                         }
-                        Switch(
-                            checked = settings.useTcp,
-                            onCheckedChange = { onUpdateSettings(settings.copy(useTcp = it)) }
-                        )
+                        Switch(checked = settings.useTcp, onCheckedChange = { onUpdateSettings(settings.copy(useTcp = it)) })
                     }
-
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -409,12 +397,8 @@ fun LiveCamerasScreen(
                             Text("Минимальная задержка", fontWeight = FontWeight.Medium)
                             Text("Буфер 0.3 сек (для локального Wi-Fi)", fontSize = 12.sp, color = Color.Gray)
                         }
-                        Switch(
-                            checked = settings.lowLatency,
-                            onCheckedChange = { onUpdateSettings(settings.copy(lowLatency = it)) }
-                        )
+                        Switch(checked = settings.lowLatency, onCheckedChange = { onUpdateSettings(settings.copy(lowLatency = it)) })
                     }
-
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -424,10 +408,7 @@ fun LiveCamerasScreen(
                             Text("Не выключать экран", fontWeight = FontWeight.Medium)
                             Text("Дисплей остаётся активным", fontSize = 12.sp, color = Color.Gray)
                         }
-                        Switch(
-                            checked = settings.keepScreenOn,
-                            onCheckedChange = { onUpdateSettings(settings.copy(keepScreenOn = it)) }
-                        )
+                        Switch(checked = settings.keepScreenOn, onCheckedChange = { onUpdateSettings(settings.copy(keepScreenOn = it)) })
                     }
                 }
             },
@@ -436,8 +417,6 @@ fun LiveCamerasScreen(
             }
         )
     }
-
-    // Полноэкранный режим одной камеры
     if (fullscreenCamera != null) {
         val cam = fullscreenCamera!!
         Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
@@ -455,7 +434,6 @@ fun LiveCamerasScreen(
             )
         }
     } else {
-        // Сетка камер
         Column(modifier = Modifier.fillMaxSize().padding(8.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
@@ -568,7 +546,6 @@ fun LiveCamerasScreen(
         )
     }
 }
-
 fun formatCodecName(sampleMimeType: String?, codecs: String?): String {
     val base = when (sampleMimeType?.lowercase()) {
         "video/avc" -> "H.264 (AVC)"
@@ -583,50 +560,103 @@ fun formatCodecName(sampleMimeType: String?, codecs: String?): String {
     return if (!codecs.isNullOrBlank() && base != "Определяется...") "$base [$codecs]" else base
 }
 
-fun findTextureView(view: View?): TextureView? {
-    if (view is TextureView) return view
+inline fun <reified T : View> findViewOfType(view: View?): T? {
+    if (view is T) return view
     if (view is ViewGroup) {
         for (i in 0 until view.childCount) {
-            val found = findTextureView(view.getChildAt(i))
+            val found = findViewOfType<T>(view.getChildAt(i))
             if (found != null) return found
         }
     }
     return null
 }
 
-fun saveBitmapToGallery(context: Context, bitmap: Bitmap, cameraName: String) {
-    try {
-        val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val safeName = cameraName.replace(Regex("[^a-zA-Z0-9а-яА-Я_-]"), "_")
-        val fileName = "${safeName}_$timeStamp.jpg"
+fun capturePlayerScreenshot(
+    playerView: PlayerView?,
+    onResult: (Bitmap?) -> Unit
+) {
+    if (playerView == null) {
+        onResult(null)
+        return
+    }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/MediaMTX")
-            }
-            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            if (uri != null) {
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
-                }
-                Toast.makeText(context, "Скриншот сохранён в Галерею", Toast.LENGTH_SHORT).show()
+    val textureView = findViewOfType<TextureView>(playerView)
+    if (textureView != null) {
+        onResult(textureView.bitmap)
+        return
+    }
+
+    val surfaceView = findViewOfType<SurfaceView>(playerView)
+    if (surfaceView != null && surfaceView.holder.surface.isValid && surfaceView.width > 0 && surfaceView.height > 0) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val bitmap = Bitmap.createBitmap(surfaceView.width, surfaceView.height, Bitmap.Config.ARGB_8888)
+            try {
+                PixelCopy.request(
+                    surfaceView,
+                    bitmap,
+                    { copyResult ->
+                        if (copyResult == PixelCopy.SUCCESS) {
+                            onResult(bitmap)
+                        } else {
+                            bitmap.recycle()
+                            onResult(null)
+                        }
+                    },
+                    Handler(Looper.getMainLooper())
+                )
+            } catch (e: Exception) {
+                bitmap.recycle()
+                onResult(null)
             }
         } else {
-            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "MediaMTX")
-            if (!dir.exists()) dir.mkdirs()
-            val file = File(dir, fileName)
-            FileOutputStream(file).use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
-            }
-            Toast.makeText(context, "Сохранено: ${file.absolutePath}", Toast.LENGTH_SHORT).show()
+            onResult(null)
         }
-    } catch (e: Exception) {
-        Toast.makeText(context, "Ошибка сохранения скриншота", Toast.LENGTH_SHORT).show()
+    } else {
+        onResult(null)
     }
 }
 
+suspend fun saveBitmapToGalleryAsync(context: Context, bitmap: Bitmap, cameraName: String) {
+    val message = withContext(Dispatchers.IO) {
+        try {
+            val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val safeName = cameraName.replace(Regex("[^a-zA-Z0-9а-яА-Я_-]"), "_")
+            val fileName = "${safeName}_$timeStamp.jpg"
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/MediaMTX")
+                }
+                val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                    }
+                    "Скриншот сохранён в Галерею"
+                } else {
+                    "Не удалось создать файл в Галерее"
+                }
+            } else {
+                val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "MediaMTX")
+                if (!dir.exists()) dir.mkdirs()
+                val file = File(dir, fileName)
+                FileOutputStream(file).use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                }
+                "Сохранено: ${file.absolutePath}"
+            }
+        } catch (e: SecurityException) {
+            "Нет разрешения на запись в память"
+        } catch (e: Exception) {
+            "Ошибка сохранения скриншота"
+        } finally {
+            bitmap.recycle()
+        }
+    }
+    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+}
 @Composable
 fun RtspPlayerCard(
     camera: CameraItem,
@@ -641,6 +671,7 @@ fun RtspPlayerCard(
     onStatsUpdate: (StreamStats) -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var isMuted by remember { mutableStateOf(!isFullscreen) }
     var useSubStream by remember { mutableStateOf(!isFullscreen && camera.subStreamUrl.isNotBlank()) }
     var statusText by remember { mutableStateOf("Подключение...") }
@@ -662,6 +693,10 @@ fun RtspPlayerCard(
 
     val activeUrl = if (useSubStream && camera.subStreamUrl.isNotBlank()) camera.subStreamUrl else camera.rtspUrl
 
+    val bandwidthMeter = remember(activeUrl, settings.useTcp, settings.lowLatency) {
+        DefaultBandwidthMeter.Builder(context).build()
+    }
+
     val exoPlayer = remember(activeUrl, settings.useTcp, settings.lowLatency) {
         val rtspFactory = RtspMediaSource.Factory()
             .setForceUseRtpTcp(settings.useTcp)
@@ -680,6 +715,7 @@ fun RtspPlayerCard(
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(rtspFactory)
             .setLoadControl(loadControl)
+            .setBandwidthMeter(bandwidthMeter)
             .build()
     }
 
@@ -716,10 +752,7 @@ fun RtspPlayerCard(
         }
     }
 
-    // Мониторинг разрешения, кодека, FPS и скорости приёма
     LaunchedEffect(exoPlayer, activeUrl) {
-        val uid = android.os.Process.myUid()
-        var lastRxBytes = TrafficStats.getUidRxBytes(uid)
         var lastRenderedFrames = 0
         var lastCheckTime = System.currentTimeMillis()
 
@@ -731,15 +764,16 @@ fun RtspPlayerCard(
             val format = exoPlayer.videoFormat
             val size = exoPlayer.videoSize
             val counters = exoPlayer.videoDecoderCounters
-            val currentRxBytes = TrafficStats.getUidRxBytes(uid)
 
             if (dtSec > 0) {
                 val headerBitrate = format?.bitrate ?: -1
                 if (headerBitrate > 0) {
                     liveBitrateKbps = headerBitrate / 1000
-                } else if (lastRxBytes != TrafficStats.UNSUPPORTED.toLong() && currentRxBytes >= lastRxBytes) {
-                    val deltaBytes = currentRxBytes - lastRxBytes
-                    liveBitrateKbps = ((deltaBytes * 8.0) / 1000.0 / dtSec).toInt()
+                } else {
+                    val estBps = bandwidthMeter.bitrateEstimate
+                    if (estBps > 0 && estBps != Long.MAX_VALUE) {
+                        liveBitrateKbps = (estBps / 1000).toInt()
+                    }
                 }
 
                 if (counters != null) {
@@ -755,7 +789,6 @@ fun RtspPlayerCard(
                 }
             }
 
-            lastRxBytes = currentRxBytes
             lastCheckTime = now
 
             val w = if (size.width > 0) size.width else (format?.width ?: 0)
@@ -775,14 +808,12 @@ fun RtspPlayerCard(
         }
     }
 
-    // Автопереподключение каждые 3 секунды при обрыве
     LaunchedEffect(statusText) {
         if (statusText.contains("Обрыв") || statusText.contains("завершён")) {
             delay(3000)
             reconnectTrigger++
         }
     }
-
     val zoomModifier = if (isFullscreen) {
         Modifier.pointerInput(Unit) {
             detectTransformGestures { _, pan, zoom, _ ->
@@ -814,6 +845,12 @@ fun RtspPlayerCard(
                         playerViewRef = this
                     }
                 },
+                update = { view ->
+                    if (view.player !== exoPlayer) {
+                        view.player = exoPlayer
+                    }
+                    playerViewRef = view
+                },
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer(
@@ -827,7 +864,6 @@ fun RtspPlayerCard(
                     }
             )
 
-            // Верхняя панель (Название, FPS/скорость, свойства, редактирование, удаление)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -865,7 +901,6 @@ fun RtspPlayerCard(
                 }
             }
 
-            // Нижняя левая панель (Сортировка в сетке или сброс зума)
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -893,7 +928,6 @@ fun RtspPlayerCard(
                 }
             }
 
-            // Нижняя правая панель (HD/SD, Скриншот, Звук, Полный экран)
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -917,12 +951,14 @@ fun RtspPlayerCard(
                 }
                 IconButton(
                     onClick = {
-                        val tv = findTextureView(playerViewRef)
-                        val bmp = tv?.bitmap
-                        if (bmp != null) {
-                            saveBitmapToGallery(context, bmp, camera.name)
-                        } else {
-                            Toast.makeText(context, "Дождитесь загрузки видеокадра", Toast.LENGTH_SHORT).show()
+                        capturePlayerScreenshot(playerViewRef) { bmp ->
+                            if (bmp != null) {
+                                scope.launch {
+                                    saveBitmapToGalleryAsync(context, bmp, camera.name)
+                                }
+                            } else {
+                                Toast.makeText(context, "Дождитесь загрузки видеокадра", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     },
                     modifier = Modifier.size(32.dp)
@@ -949,7 +985,6 @@ fun RtspPlayerCard(
         }
     }
 }
-
 @Composable
 fun CameraEditDialog(
     title: String,
@@ -1066,9 +1101,6 @@ fun CameraEditDialog(
         }
     )
 }
-
-// --- ЭКРАН 2: АРХИВ MEDIAMTX (СОХРАНЕНИЕ ФОРМЫ, MATERIAL3 КАЛЕНДАРЬ И СКАЧИВАНИЕ MP4) ---
-
 @Composable
 fun ArchiveScreen(storage: AppStorage) {
     val context = LocalContext.current
@@ -1076,11 +1108,28 @@ fun ArchiveScreen(storage: AppStorage) {
     val savedCameras = remember { storage.loadCameras() }
     val initialForm = remember { storage.loadArchiveForm() }
 
+    val initialLocalDateTime = remember {
+        try {
+            val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            val parsedDate = isoFormat.parse(initialForm.start) ?: Date()
+            val dFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+            val tFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+            Pair(dFmt.format(parsedDate), tFmt.format(parsedDate))
+        } catch (e: Exception) {
+            Pair("2026-12-20", "12:00:00")
+        }
+    }
+
     var ip by remember { mutableStateOf(initialForm.ip) }
     var port by remember { mutableStateOf(initialForm.port) }
     var path by remember { mutableStateOf(initialForm.path) }
     var admin by remember { mutableStateOf(initialForm.admin) }
     var password by remember { mutableStateOf(initialForm.password) }
+
+    var dateInput by remember { mutableStateOf(initialLocalDateTime.first) }
+    var timeInput by remember { mutableStateOf(initialLocalDateTime.second) }
     var start by remember { mutableStateOf(initialForm.start) }
     var duration by remember { mutableStateOf(initialForm.duration) }
 
@@ -1102,6 +1151,24 @@ fun ArchiveScreen(storage: AppStorage) {
         is24Hour = true
     )
 
+    LaunchedEffect(dateInput, timeInput) {
+        try {
+            val normalizedTime = when (timeInput.trim().length) {
+                5 -> "${timeInput.trim()}:00"
+                else -> timeInput.trim()
+            }
+            val localFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+            val parsedLocal = localFormat.parse("${dateInput.trim()} $normalizedTime")
+            if (parsedLocal != null) {
+                val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }
+                start = isoFormat.format(parsedLocal)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     LaunchedEffect(ip, port, path, admin, password, start, duration) {
         storage.saveArchiveForm(
             ArchiveFormState(ip, port, path, admin, password, start, duration)
@@ -1121,12 +1188,15 @@ fun ArchiveScreen(storage: AppStorage) {
     }
 
     fun buildPlaybackUrl(): String {
-        val cleanIp = ip.trim()
-        val cleanPort = port.trim()
-        val encodedPath = URLEncoder.encode(path.trim(), "UTF-8")
-        val encodedStart = URLEncoder.encode(start.trim(), "UTF-8")
-        val cleanDuration = duration.trim()
-        return "http://$cleanIp:$cleanPort/get?path=$encodedPath&start=$encodedStart&duration=$cleanDuration"
+        return Uri.Builder()
+            .scheme("http")
+            .encodedAuthority("${ip.trim()}:${port.trim()}")
+            .appendPath("get")
+            .appendQueryParameter("path", path.trim())
+            .appendQueryParameter("start", start.trim())
+            .appendQueryParameter("duration", duration.trim())
+            .build()
+            .toString()
     }
 
     fun playArchiveSegment() {
@@ -1161,7 +1231,6 @@ fun ArchiveScreen(storage: AppStorage) {
     ) {
         Text("Архив сервера MediaMTX", fontSize = 20.sp, fontWeight = FontWeight.Bold)
 
-        // Быстрый выбор параметров из сохранённых камер
         if (savedCameras.isNotEmpty()) {
             Box {
                 OutlinedButton(
@@ -1202,7 +1271,6 @@ fun ArchiveScreen(storage: AppStorage) {
             }
         }
 
-        // Видеоплеер архива и переключатель скорости (1x, 2x, 4x)
         if (currentPlayUrl != null) {
             Box(
                 modifier = Modifier
@@ -1239,7 +1307,6 @@ fun ArchiveScreen(storage: AppStorage) {
             }
         }
 
-        // Поля ввода параметров MediaMTX
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
                 value = ip,
@@ -1274,38 +1341,56 @@ fun ArchiveScreen(storage: AppStorage) {
                 singleLine = true
             )
         }
-
-        OutlinedTextField(
-            value = path,
-            onValueChange = { path = it },
-            label = { Text("Камера (path, например cam1)") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true
-        )
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
-                value = start,
-                onValueChange = { start = it },
-                label = { Text("start (ISO время)") },
+                value = path,
+                onValueChange = { path = it },
+                label = { Text("Камера (path)") },
                 modifier = Modifier.weight(2f),
-                singleLine = true,
-                trailingIcon = {
-                    IconButton(onClick = { showDatePicker = true }) {
-                        Icon(Icons.Default.CalendarMonth, contentDescription = "Выбрать дату и время")
-                    }
-                }
+                singleLine = true
             )
             OutlinedTextField(
                 value = duration,
                 onValueChange = { duration = it },
-                label = { Text("duration (сек)") },
+                label = { Text("Длит. (сек)") },
                 modifier = Modifier.weight(1f),
                 singleLine = true
             )
         }
 
-        // Кнопки управления архивом
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = dateInput,
+                onValueChange = { dateInput = it },
+                label = { Text("Дата (ГГГГ-ММ-ДД)") },
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+                trailingIcon = {
+                    IconButton(onClick = { showDatePicker = true }) {
+                        Icon(Icons.Default.CalendarMonth, contentDescription = "Выбрать дату в календаре")
+                    }
+                }
+            )
+            OutlinedTextField(
+                value = timeInput,
+                onValueChange = { timeInput = it },
+                label = { Text("Время (ЧЧ:ММ:СС)") },
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+                trailingIcon = {
+                    IconButton(onClick = { showTimePicker = true }) {
+                        Icon(Icons.Default.Schedule, contentDescription = "Выбрать время")
+                    }
+                }
+            )
+        }
+
+        Text(
+            text = "Запрос на сервер (UTC): $start",
+            fontSize = 11.sp,
+            color = Color.Gray
+        )
+
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Button(
                 onClick = { playArchiveSegment() },
@@ -1359,8 +1444,6 @@ fun ArchiveScreen(storage: AppStorage) {
         if (infoMessage.isNotEmpty()) {
             Text(infoMessage, color = Color(0xFFFFB74D), fontSize = 13.sp)
         }
-
-        // Список найденных на сервере сегментов
         segments.forEach { seg ->
             Card(
                 modifier = Modifier
@@ -1368,6 +1451,16 @@ fun ArchiveScreen(storage: AppStorage) {
                     .clickable {
                         start = seg.start
                         duration = seg.duration
+                        try {
+                            val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                                timeZone = TimeZone.getTimeZone("UTC")
+                            }
+                            val parsed = isoFormat.parse(seg.start)
+                            if (parsed != null) {
+                                dateInput = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(parsed)
+                                timeInput = SimpleDateFormat("HH:mm:ss", Locale.US).format(parsed)
+                            }
+                        } catch (_: Exception) {}
                         playArchiveSegment()
                     }
             ) {
@@ -1386,16 +1479,25 @@ fun ArchiveScreen(storage: AppStorage) {
         }
     }
 
-    // Material3 Календарь
     if (showDatePicker) {
         DatePickerDialog(
             onDismissRequest = { showDatePicker = false },
             confirmButton = {
                 TextButton(onClick = {
+                    val selectedDateMillis = datePickerState.selectedDateMillis ?: System.currentTimeMillis()
+                    val utcCal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+                        timeInMillis = selectedDateMillis
+                    }
+                    dateInput = String.format(
+                        Locale.US,
+                        "%04d-%02d-%02d",
+                        utcCal.get(Calendar.YEAR),
+                        utcCal.get(Calendar.MONTH) + 1,
+                        utcCal.get(Calendar.DAY_OF_MONTH)
+                    )
                     showDatePicker = false
-                    showTimePicker = true
                 }) {
-                    Text("Далее (время)")
+                    Text("Выбрать")
                 }
             },
             dismissButton = {
@@ -1408,7 +1510,6 @@ fun ArchiveScreen(storage: AppStorage) {
         }
     }
 
-    // Material3 Часы
     if (showTimePicker) {
         AlertDialog(
             onDismissRequest = { showTimePicker = false },
@@ -1420,24 +1521,12 @@ fun ArchiveScreen(storage: AppStorage) {
             },
             confirmButton = {
                 Button(onClick = {
-                    val selectedDateMillis = datePickerState.selectedDateMillis ?: System.currentTimeMillis()
-                    val utcCal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
-                        timeInMillis = selectedDateMillis
-                    }
-                    val localCal = Calendar.getInstance().apply {
-                        set(
-                            utcCal.get(Calendar.YEAR),
-                            utcCal.get(Calendar.MONTH),
-                            utcCal.get(Calendar.DAY_OF_MONTH),
-                            timePickerState.hour,
-                            timePickerState.minute,
-                            0
-                        )
-                    }
-                    val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
-                        timeZone = TimeZone.getTimeZone("UTC")
-                    }
-                    start = isoFormat.format(localCal.time)
+                    timeInput = String.format(
+                        Locale.US,
+                        "%02d:%02d:00",
+                        timePickerState.hour,
+                        timePickerState.minute
+                    )
                     showTimePicker = false
                 }) {
                     Text("Готово")
@@ -1466,7 +1555,7 @@ suspend fun downloadArchiveMp4(
             reqBuilder.header("Authorization", auth)
         }
 
-        OkHttpClient().newCall(reqBuilder.build()).execute().use { resp ->
+        sharedHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) return@withContext false
             val bodyStream = resp.body?.byteStream() ?: return@withContext false
 
@@ -1508,8 +1597,14 @@ suspend fun fetchMediaMtxSegments(
     pass: String
 ): List<ArchiveSegment> = withContext(Dispatchers.IO) {
     try {
-        val encodedPath = URLEncoder.encode(path, "UTF-8")
-        val url = "http://$ip:$port/list?path=$encodedPath"
+        val url = Uri.Builder()
+            .scheme("http")
+            .encodedAuthority("$ip:$port")
+            .appendPath("list")
+            .appendQueryParameter("path", path)
+            .build()
+            .toString()
+
         val reqBuilder = Request.Builder().url(url)
 
         if (user.isNotEmpty()) {
@@ -1517,7 +1612,7 @@ suspend fun fetchMediaMtxSegments(
             reqBuilder.header("Authorization", auth)
         }
 
-        OkHttpClient().newCall(reqBuilder.build()).execute().use { resp ->
+        sharedHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) return@withContext emptyList()
             val body = resp.body?.string() ?: return@withContext emptyList()
             val arr = JSONArray(body)
@@ -1537,3 +1632,5 @@ suspend fun fetchMediaMtxSegments(
         emptyList()
     }
 }
+
+
